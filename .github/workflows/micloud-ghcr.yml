@@ -1,0 +1,78 @@
+name: Publish MiCloud to GHCR
+on:
+  workflow_dispatch:
+  push:
+    branches: [release/v4.2.9-micloud]
+    paths:
+      - .github/workflows/micloud-ghcr.yml
+      - deploy/micloud/**
+      - '**/*.go'
+      - go.mod
+      - go.sum
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: micloud-ghcr
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'LinMoyuu/OpenList' && github.ref == 'refs/heads/release/v4.2.9-micloud'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      IMAGE: ghcr.io/linmoyuu/openlist-micloud
+      VERSION: v4.2.9-micloud.1
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Embed matching OpenList frontend
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          web="${VERSION%%-micloud*}"
+          gh release download "$web" -R OpenListTeam/OpenList-Frontend \
+            -p "openlist-frontend-dist-$web.tar.gz" -O "$RUNNER_TEMP/web.tar.gz"
+          tar -xzf "$RUNNER_TEMP/web.tar.gz" -C public/dist
+          test -s public/dist/index.html
+      - name: Compile Linux binaries from the fork
+        run: |
+          set -euo pipefail
+          export CGO_ENABLED=0 GOOS=linux
+          go list -deps . | grep -Fx github.com/OpenListTeam/OpenList/v4/drivers/micloud
+          pkg=github.com/OpenListTeam/OpenList/v4/internal/conf
+          web="${VERSION%%-micloud*}"
+          flags="-w -s -X '$pkg.BuiltAt=$(date -u +'%F %T %z')' -X '$pkg.GitCommit=${GITHUB_SHA:0:12}' -X '$pkg.Version=$VERSION' -X '$pkg.WebVersion=${web#v}'"
+          for arch in amd64 arm64; do
+            GOARCH="$arch" go build -trimpath -tags=jsoniter -ldflags="$flags" -o "deploy/micloud/openlist-$arch" .
+            file "deploy/micloud/openlist-$arch"
+          done
+          cp LICENSE deploy/micloud/
+      - name: Smoke test the amd64 image
+        run: |
+          docker build -t micloud:test deploy/micloud
+          docker run -d --name smoke -p 127.0.0.1:15244:5244 micloud:test
+          trap 'docker rm -f smoke' EXIT
+          curl -fsS --retry 15 --retry-connrefused --retry-delay 2 http://127.0.0.1:15244/ping
+          curl -fsS http://127.0.0.1:15244/ -o "$RUNNER_TEMP/index.html"
+          test -s "$RUNNER_TEMP/index.html"
+      - uses: docker/setup-buildx-action@v3
+      - name: Publish version, latest and commit tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx build --platform linux/amd64,linux/arm64 \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            -t "$IMAGE:$VERSION" -t "$IMAGE:latest" -t "$IMAGE:sha-${GITHUB_SHA:0:12}" \
+            --push deploy/micloud
+          docker buildx imagetools inspect "$IMAGE:$VERSION"
