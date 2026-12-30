@@ -57,10 +57,13 @@ jobs:
           cp LICENSE deploy/micloud/
       - name: Smoke test the amd64 image
         run: |
-          docker build -t micloud:test deploy/micloud
-          docker run -d --name smoke -p 127.0.0.1:15244:5244 micloud:test
-          trap 'docker rm -f smoke' EXIT
-          curl -fsS --retry 15 --retry-connrefused --retry-delay 2 http://127.0.0.1:15244/ping
+          cd deploy/micloud
+          export OPENLIST_PORT=15244
+          docker compose config --quiet
+          docker build -t "$IMAGE:$VERSION" .
+          trap 'docker compose logs --tail=60; docker compose down -v' EXIT
+          docker compose up -d --pull never --wait --wait-timeout 100
+          curl -fsS http://127.0.0.1:15244/ping
           curl -fsS http://127.0.0.1:15244/ -o "$RUNNER_TEMP/index.html"
           test -s "$RUNNER_TEMP/index.html"
       - uses: docker/setup-buildx-action@v3
